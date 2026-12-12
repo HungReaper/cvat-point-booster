@@ -9,7 +9,11 @@
   // ground: độ cao mặt đất z (m, hệ lidar) của đường kẻ ở view Side/Front; null = tự lấy từ calib
   // showGround: hiện đường mặt đất (nút "Đặt lại mặc định" không đổi mục này)
   // refTable: hiện bảng kích thước tham chiếu (L, W, H) khi chọn class / chọn cuboid
-  const DEFAULTS = Object.freeze({ size: 2, bright: 1.5, mode: 1, smooth: 0, world: 4, ground: null, showGround: 0, refTable: 1 });
+  // lockSel: chỉ bấm vào dòng trong danh sách object bên phải mới đổi object đang chọn; rê chuột hay
+  //          bấm trong view 3D không đổi (nút "Đặt lại mặc định" không đổi mục này)
+  const DEFAULTS = Object.freeze({
+    size: 2, bright: 1.5, mode: 1, smooth: 0, world: 4, ground: null, showGround: 0, refTable: 1, lockSel: 0,
+  });
   // Giới hạn của các ô số / thanh trượt: [min, max, số chữ số sau dấu "."]
   const RANGES = Object.freeze({ size: [0.5, 8, 1], world: [0, 20, 1], bright: [0.5, 4, 1], ground: [-10, 5, 2] });
   const roundTo = (v, dec) => Math.round(v * 10 ** dec) / 10 ** dec;
@@ -490,6 +494,80 @@
     };
   }
 
+  // ---- Khoá object đang chọn: chỉ bấm vào dòng trong danh sách object bên phải mới chọn ----
+  // CVAT tự đổi object đang chọn ở các chỗ:
+  //  - view 3D: rê chuột qua cuboid (vòng render), bấm chuột (bấm chỗ trống = bỏ chọn) -> 'canvas.selected';
+  //    double-click cuboid -> 'canvas.doubleclicked' (zoom tới cuboid rồi chọn nó).
+  //  - thanh bên: onMouseEnter (React) của mỗi dòng object.
+  // Khi bật khoá: chặn hết các đường trên; bấm vào dòng trong danh sách bên phải là cách duy nhất để chọn.
+  // (Double-click cuboid trong 3D vẫn zoom tới nó, chỉ không đổi object đang chọn.)
+  const ITEM_SEL = '.cvat-objects-sidebar-state-item';
+  const ITEM_ID = /^cvat-objects-sidebar-state-item-(\d+)$/;
+  const closestItem = (n) => (n && n.nodeType === 1 && typeof n.closest === 'function' ? n.closest(ITEM_SEL) : null);
+
+  const blockViewSelect = (e) => {
+    if (cfg.lockSel) e.stopImmediatePropagation(); // CVAT không nhận được nên giữ nguyên object đang chọn
+  };
+  window.addEventListener('canvas.selected', blockViewSelect, true);
+  window.addEventListener('canvas.doubleclicked', blockViewSelect, true);
+
+  // Thanh bên: React suy ra onMouseEnter từ 'mouseout'/'mouseover' gốc. Chặn sự kiện khi chuột đi sang
+  // một dòng object khác, rồi phát lại 'mouseout' tới vùng bao ngoài dòng đó để các dòng/tooltip cũ
+  // vẫn nhận onMouseLeave như bình thường (nhưng dòng mới không nhận onMouseEnter).
+  const blockItemEnter = (e) => {
+    if (!cfg.lockSel) return;
+    const toItem = closestItem(e.type === 'mouseout' ? e.relatedTarget : e.target);
+    const fromItem = closestItem(e.type === 'mouseout' ? e.target : e.relatedTarget);
+    if (!toItem || toItem === fromItem) return;
+    e.stopImmediatePropagation();
+    if (e.type === 'mouseout' && toItem.parentElement) {
+      e.target.dispatchEvent(new MouseEvent('mouseout', {
+        bubbles: true, cancelable: true, view: window, clientX: e.clientX, clientY: e.clientY,
+        screenX: e.screenX, screenY: e.screenY, relatedTarget: toItem.parentElement,
+      }));
+    }
+  };
+  window.addEventListener('mouseout', blockItemEnter, true);
+  window.addEventListener('mouseover', blockItemEnter, true);
+
+  // Thanh bên: CVAT chỉ chọn khi rê chuột vào dòng, nên khi khoá thì tự chọn lúc bấm vào dòng.
+  // Giữ Ctrl/Shift/Alt (chọn nhiều) thì để CVAT tự xử lý.
+  window.addEventListener('pointerdown', (e) => {
+    if (!cfg.lockSel || e.button !== 0 || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
+    const item = closestItem(e.target);
+    const m = item && ITEM_ID.exec(item.id);
+    const s = m && findStore();
+    if (!s || typeof s.dispatch !== 'function') return;
+    const id = Number(m[1]);
+    const ann = s.getState().annotation || {};
+    const cur = ann.annotations && ann.annotations.activatedStateID;
+    const simplified = ann.simplify && ann.simplify.objectState; // CVAT đang khoá vào 1 object: tôn trọng
+    if (cur === id || (simplified && simplified.clientID != null && simplified.clientID !== id)) return;
+    s.dispatch({
+      type: 'ACTIVATE_OBJECT',
+      payload: { activatedStateID: id, activatedElementID: null, activatedAttributeID: null },
+    });
+  }, true);
+
+  // Xoay đầu xe 90° (deg = +90 ngược chiều kim đồng hồ nhìn từ trên, -90 thuận chiều) cho cuboid đang chọn.
+  // Đổi chỗ L và W nên khung đáy giữ nguyên trên mặt đất, chỉ đổi hướng mũi tên đỏ.
+  // Phát 'canvas.edited' giống khi kéo box trong view 3D => CVAT tự lưu, vẽ lại, Ctrl+Z hoàn tác được.
+  // shortcut: dựa vào listener 'canvas.edited' của canvas-wrapper3D; CVAT đổi tên sự kiện thì nút không có tác dụng.
+  function rotateHeading(deg) {
+    const s = findStore();
+    const ann = s && s.getState().annotation;
+    const canvas = ann && ann.canvas && ann.canvas.instance;
+    const id = ann && ann.annotations && ann.annotations.activatedStateID;
+    const state = id == null ? null : (ann.annotations.states || []).find((x) => x.clientID === id);
+    if (!state || state.lock || String(state.shapeType).toLowerCase() !== 'cuboid' || !canvas) return false;
+    const p = Array.from(state.points);
+    let yaw = p[5] + (deg * Math.PI) / 180;
+    yaw = Math.atan2(Math.sin(yaw), Math.cos(yaw)); // đưa về (-π, π]
+    [p[5], p[6], p[7]] = [yaw, p[7], p[6]];
+    canvas.html().perspective.dispatchEvent(new CustomEvent('canvas.edited', { detail: { state, points: p } }));
+    return true;
+  }
+
   // Khung bảng tham chiếu: tự hiện trong job 3D theo class đang chọn, kéo thả được, "×" ẩn đến khi đổi class.
   // Có cuboid đang chọn thì thêm dòng kích thước của box đó và tô xanh loại xe khớp.
   function buildRefCard(ui, saveUI) {
@@ -563,11 +641,26 @@
     const td = (s, extra = '') => `<td style="padding:2px 6px;white-space:nowrap;${extra}">${s}</td>`;
     const tdR = (s, extra = '') => td(s, 'text-align:right;' + extra);
 
+    const rotBtn = (deg, text, tip) =>
+      `<button type="button" data-rot="${deg}" title="${tip}" style="flex:1;padding:3px 0;cursor:pointer;` +
+      'background:#1a2433;color:#91caff;border:1px solid #4096ff;border-radius:4px;font:12px sans-serif">' +
+      `${text}</button>`;
+    const ROT_HTML =
+      '<div style="display:flex;gap:6px;margin-top:6px">' +
+      rotBtn(90, '↺ Xoay đầu xe 90°', 'Xoay mũi tên đỏ 90° ngược chiều kim đồng hồ (nhìn từ trên). L và W đổi chỗ, khung đáy giữ nguyên') +
+      rotBtn(-90, '↻ Xoay đầu xe 90°', 'Xoay mũi tên đỏ 90° thuận chiều kim đồng hồ (nhìn từ trên). L và W đổi chỗ, khung đáy giữ nguyên') +
+      '</div>';
+    bodyEl.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-rot]');
+      if (b) rotateHeading(Number(b.dataset.rot));
+    });
+
     function render(sel, name, key) {
       const rows = SIZE_REF[key];
       titleEl.textContent = `Kích thước tham chiếu: ${name}`;
+      const rot = sel.dims ? ROT_HTML : '';
       if (!rows) {
-        bodyEl.innerHTML = '<div style="opacity:.8"></div>';
+        bodyEl.innerHTML = '<div style="opacity:.8"></div>' + rot;
         bodyEl.firstChild.textContent = `Guideline chưa có bảng tham chiếu cho class "${name}".`;
         return;
       }
@@ -598,6 +691,7 @@
             : swapFit ? '⚠ L và W có vẻ bị đảo: kiểm tra hướng đầu xe (mũi tên đỏ)'
               : '⚠ Box nằm ngoài bảng tham chiếu: đối chiếu lại point cloud và camera') + '</div>';
       }
+      html += rot;
       html += '<div style="margin-top:5px;opacity:.55">Guideline 3D Cuboid §4.3 · point cloud và camera là bằng chứng chính</div>';
       bodyEl.innerHTML = html;
     }
@@ -683,6 +777,8 @@
       check('mode', 'Tô màu theo vòng khoảng cách') +
       check('smooth', 'Chuyển màu mượt giữa các vòng') +
       check('refTable', 'Bảng L × W × H khi chọn class') +
+      `<label style="display:block;margin-top:6px" title="Bật: rê chuột qua object khác (view 3D, thanh bên) không đổi object đang chọn; bấm vào object mới chọn. Alt+L để bật/tắt nhanh">` +
+      `<input type="checkbox" id="pb-lockSel" ${cfg.lockSel ? 'checked' : ''}> 🔒 Chỉ chọn object ở danh sách bên phải (Alt+L)</label>` +
       '<div id="pb-legend" style="margin-top:6px;line-height:18px"></div>' +
       '<div id="pb-origin" style="margin-top:4px;opacity:.7"></div>' +
       `<div style="margin-top:8px;padding-top:6px;border-top:1px solid #333">` +
@@ -765,7 +861,7 @@
 
     // ---- Điều khiển ----
     const SLIDERS = ['size', 'world', 'bright', 'ground'];
-    const CHECKS = ['mode', 'smooth', 'refTable'];
+    const CHECKS = ['mode', 'smooth', 'refTable', 'lockSel'];
     const showError = (k, msg) => {
       const err = d.querySelector('#pb-e-' + k);
       err.textContent = msg || '';
@@ -873,8 +969,9 @@
       });
     });
     d.querySelector('#pb-reset').addEventListener('click', () => {
-      const showGround = cfg.showGround; // giữ nguyên trạng thái ẩn/hiện đường mặt đất
-      Object.assign(cfg, DEFAULTS, { showGround });
+      // giữ nguyên trạng thái ẩn/hiện đường mặt đất và khoá chọn object
+      const { showGround, lockSel } = cfg;
+      Object.assign(cfg, DEFAULTS, { showGround, lockSel });
       save();
       syncUI();
       ref.update(true);
@@ -882,8 +979,29 @@
 
     const ref = buildRefCard(ui, saveUI);
 
+    // Thông báo ngắn giữa cạnh dưới màn hình (dùng khi bật/tắt khoá bằng phím tắt)
+    const toast = document.createElement('div');
+    toast.style.cssText =
+      'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:2147483647;display:none;' +
+      'padding:6px 12px;border-radius:6px;background:rgba(20,20,20,.9);color:#fff;font:13px sans-serif;pointer-events:none';
+    document.body.appendChild(toast);
+    let toastTimer = 0;
+    const showToast = (text) => {
+      toast.textContent = text;
+      toast.style.display = '';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.style.display = 'none'; }, 1500);
+    };
+
     d.addEventListener('keydown', (e) => e.stopPropagation()); // tránh phím tắt CVAT
     window.addEventListener('keydown', (e) => {
+      if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && e.code === 'KeyL' && !e.repeat) {
+        e.preventDefault();
+        cfg.lockSel = cfg.lockSel ? 0 : 1;
+        save();
+        d.querySelector('#pb-lockSel').checked = !!cfg.lockSel;
+        showToast(cfg.lockSel ? '🔒 Khoá chọn: chỉ bấm trong danh sách bên phải mới chọn object' : '🔓 Bỏ khoá: rê chuột là chọn (như CVAT)');
+      }
       if (e.altKey && e.code === 'KeyP') {
         d.style.display = d.style.display === 'none' ? '' : 'none';
         if (d.style.display === '') place(ui.x, ui.y);
